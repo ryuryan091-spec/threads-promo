@@ -143,3 +143,36 @@ def test_w7_company_pattern_out_of_scope(mod):
     """판정은 금칙어만(회사명·실명 패턴은 범위 밖 — 리뷰 W7 결정)."""
     assert run_moderate.matches(f"{TERM} 이야기") is True
     assert run_moderate.matches("라마바주식회사 김철수 과장") is False
+
+
+# ── 댓글 읽기 실패 사유·반복 중단 (2026-12-14) ──────────────
+def test_read_failure_records_graph_code_and_stops_repeating(mod):
+    """2026-11-26~66회 연속 실패: 게시물 2건을 매번 각각 불러 code=10 으로 실패했다.
+
+    같은 토큰·같은 페이지라 결과가 같으므로 한 번만 부르고, 사유 코드를 DB-11 에 남긴다.
+    """
+    _, g = mod
+    for path in ("61_1/comments", "61_2/comments"):
+        g.handlers[("GET", path)] = err(10)
+    log = run()
+    assert "comments_read_failed:1:code=10" in log.codes
+    assert [c[1] for c in g.calls if c[1].endswith("/comments")] == ["61_1/comments"]
+
+
+def test_read_failure_other_reason_keeps_going(mod):
+    """권한·토큰이 아닌 실패(일시 오류)는 게시물마다 다를 수 있으니 계속 확인한다."""
+    _, g = mod
+    for path in ("61_1/comments", "61_2/comments"):
+        g.handlers[("GET", path)] = g.exceptions.Timeout("timeout")
+    log = run()
+    assert "comments_read_failed:2:request_error" in log.codes
+
+
+def test_permission_warning_names_required_scope(mod, caplog):
+    _, g = mod
+    g.handlers[("GET", "61_1/comments")] = err(10)
+    with caplog.at_level(logging.WARNING, logger="p76.run_moderate"):
+        run()
+    mine = " ".join(r.getMessage() for r in caplog.records if r.name == "p76.run_moderate")
+    assert "pages_read_user_content" in mine
+    assert "synthetic error" not in mine  # 공급자 메시지 원문은 남기지 않는다

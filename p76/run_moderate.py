@@ -28,11 +28,25 @@ from datetime import UTC, datetime, timedelta
 from p76 import cli, graph, notion, safety, settings
 from p76.runlog import RunLog
 
-VERSION = "1.1.0"  # 1.1.0: 리뷰 W7 조회 날짜 필터·정렬
+VERSION = "1.2.0"  # 1.2.0: 댓글 읽기 사유 코드 기록·같은 사유 반복 중단 / 1.1.0: 리뷰 W7 조회 날짜 필터·정렬
 # 1.0.0: DN2026_0119 신규
 
 logger = logging.getLogger(__name__)
 S = settings
+
+# 토큰 단위로 같은 결과가 나오는 실패 — 나머지 게시물도 똑같이 실패하므로 호출을 반복하지 않는다.
+PAGE_WIDE = ("permission_error", "auth_error")
+COMMENT_SCOPE_HINT = " — 토큰에 pages_read_user_content(또는 Page Public Content Access) 가 필요하다"
+
+
+def reason_code(reason: str) -> str:
+    """Graph 오류 문자열(http_400:permission_error:code=10)에서 기록용 코드만 고른다.
+    공급자 메시지·본문은 남기지 않는다(SEC RR-06)."""
+    parts = (reason or "").split(":")
+    for part in parts:
+        if part.startswith("code="):
+            return part
+    return "request_error" if (reason or "").startswith("request_error") else "unknown"
 
 
 def matches(message: str) -> bool:
@@ -88,10 +102,17 @@ def body(log: RunLog, now: datetime | None = None) -> None:
     live = S.MODE == "live"
     posts = targets(now)
     counts = {"comments": 0, "already": 0, "matched": 0, "hidden": 0, "failed": 0, "read_failed": 0}
+    reasons: list[str] = []
     for post_id in posts:
-        ok, comments, _ = graph.list_comments(post_id)
+        ok, comments, reason = graph.list_comments(post_id)
         if not ok:
             counts["read_failed"] += 1
+            reasons.append(reason_code(reason))
+            if any(word in (reason or "") for word in PAGE_WIDE):
+                # 같은 토큰·같은 페이지라 나머지 게시물도 같은 이유로 실패한다(2026-11-26~ 전 실행 실측).
+                # 다음 게시물을 또 부르지 않고 한 번만 남긴다.
+                break
+            continue
         for c in comments:
             counts["comments"] += 1
             if c.get("is_hidden") is True:
@@ -116,7 +137,10 @@ def body(log: RunLog, now: datetime | None = None) -> None:
     if counts["failed"]:
         log.degrade(f"hide_failed:{counts['failed']}")
     if counts["read_failed"]:
-        log.degrade(f"comments_read_failed:{counts['read_failed']}")
+        # 사유를 함께 기록한다 — 건수만으로는 권한 문제인지 일시 오류인지 알 수 없다(2026-11-26~ 66회).
+        log.degrade(f"comments_read_failed:{counts['read_failed']}:" + "+".join(sorted(set(reasons))))
+        if "code=10" in reasons:
+            logger.warning("[Moderate] 댓글 읽기 권한 없음" + COMMENT_SCOPE_HINT)
     if safety.tripped():
         log.degrade("graph:tripped")
 
