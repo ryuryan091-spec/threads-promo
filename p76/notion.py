@@ -27,7 +27,7 @@ import requests
 from p76 import safety, settings
 from p76.redact import redact
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"  # 1.1.0: archive_page
 
 logger = logging.getLogger(__name__)
 KST = ZoneInfo("Asia/Seoul")
@@ -151,6 +151,14 @@ def update_page(page_id: str, props: dict) -> None:
         raise ReadOnlyViolation("db05_page")
     safety.guard_notion_write()
     _request("PATCH", f"/pages/{page_id}", {"properties": props})
+
+
+def archive_page(page_id: str) -> None:
+    """페이지를 휴지통으로 보낸다(노션에서 30일 안에 복원 가능). DB-05 페이지는 거부."""
+    if _norm(page_id) in _readonly_pages:
+        raise ReadOnlyViolation("db05_page")
+    safety.guard_notion_write()
+    _request("PATCH", f"/pages/{page_id}", {"archived": True})
 
 
 def create_page(db_id: str, props: dict, children: list[dict] | None = None) -> dict:

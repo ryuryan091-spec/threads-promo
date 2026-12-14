@@ -3,6 +3,10 @@ p76/run_calendar.py
 ===================
 DB-09 운영 캘린더 갱신 (매일 21:28 KST, 21:45 예약 작업 전). FR-01~03.
 
+  0. 기준(Variable PAGE76_CALENDAR_SOURCE, 기본 schedule)
+     schedule: DB-05 예약일시가 있는 날만 본편 행. 그 밖의 날에 남은 손대지 않은 행은 휴지통으로 보낸다
+               (주3회 등 실제 게시일에 맞춤. 휴재 콘텐츠 행은 PAGE76_SCHEDULE_HIATUS=true 일 때만)
+     anchor  : 아래 1번(매일 연재 가정, 이전 방식)
   1. 기준점: DB-05 에서 실제 발행된 마지막 회차·발행일과 Variable PAGE76_SCHEDULE_ANCHOR(운영 계획) 중
      회차가 더 앞선 쪽. DB-05 기준이면 지연을 반영하고, 계획 기준이면 계획대로 매일 발행된다고 본다.
      (DB-05 조회 실패 → 갱신 생략 + 알림, 기존 행 유지)
@@ -11,6 +15,7 @@ DB-09 운영 캘린더 갱신 (매일 21:28 KST, 21:45 예약 작업 전). FR-01
   3. 회장이 손댄 행(게시상태가 초안이 아님 · 본문 있음 · 검수완료)은 덮어쓰지 않는다
   4. 지난 날 행은 조회 대상에서 빼므로 수정하지 않는다
   5. 계산 결과와 같은 행은 쓰지 않는다 → 두 번 실행해도 쓰기 0 (멱등)
+  6. 휴지통으로 보낸 행은 노션에서 30일 안에 복원할 수 있다
 
 사용: python -m p76.run_calendar
 """
@@ -18,14 +23,14 @@ from __future__ import annotations
 
 import logging
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from p76 import calendar_plan, cli, ledger, notion, safety, sched, settings
 from p76.calendar_plan import Entry
 from p76.notify import send
 from p76.runlog import RunLog
 
-VERSION = "1.0.1"
+VERSION = "1.1.0"  # 1.1.0: 예약일시 기준(schedule) 캘린더 + 남는 행 정리
 
 logger = logging.getLogger(__name__)
 
@@ -64,8 +69,23 @@ def matches(page: dict, entry: Entry) -> bool:
     )
 
 
-def sync(entries: dict[date, Entry], existing: dict[str, dict], run: RunLog) -> dict[str, int]:
+def sync(entries: dict[date, Entry], existing: dict[str, dict], run: RunLog,
+         prune: bool = False) -> dict[str, int]:
+    """prune 이면 계산 결과에 없는 날의 행 중 손대지 않은 행을 휴지통으로 보낸다(existing 범위 안에서만)."""
     counts = {"create": 0, "update": 0, "same": 0, "protected": 0}
+    if prune:
+        counts["archive"] = 0
+        wanted = {d.isoformat() for d in entries}
+        for key, page in sorted(existing.items()):
+            if key in wanted:
+                continue
+            if is_protected(page):
+                counts["protected"] += 1
+                continue
+            counts["archive"] += 1
+            if safety.notion_write_allowed():
+                notion.archive_page(page["id"])
+                run.writes += 1
     for day in sorted(entries):
         entry, key = entries[day], day.isoformat()
         page = existing.get(key)
@@ -90,8 +110,39 @@ def sync(entries: dict[date, Entry], existing: dict[str, dict], run: RunLog) -> 
     return counts
 
 
+def body_schedule(log: RunLog, day0: date) -> None:
+    """DB-05 예약일시 기준. 예약일시가 있는 날만 본편, 그 밖의 손대지 않은 행은 휴지통."""
+    if settings.CALENDAR_SOURCE_INVALID:
+        log.degrade("calendar_source_invalid")
+        send("캘린더: PAGE76_CALENDAR_SOURCE 값 오류(schedule|anchor) — 예약일시 기준으로 계산")
+    horizon, hiatus = settings.CALENDAR_HORIZON_DAYS, settings.HIATUS_DAYS
+    end = day0 + timedelta(days=horizon - 1)
+    try:
+        scheduled = ledger.scheduled_episodes(day0 - timedelta(days=hiatus), end)
+    except notion.NotionError as e:
+        log.fail(f"db05_read:{e}")
+        send(f"캘린더 갱신 생략 — DB-05 조회 실패({e}). 기존 캘린더 유지")
+        return
+    entries = calendar_plan.schedule_plan(scheduled, day0, horizon, hiatus, with_hiatus=settings.SCHEDULE_HIATUS)
+    try:
+        counts = sync(entries, ledger.calendar_rows(day0, end), log, prune=True)
+    except notion.NotionError as e:
+        log.fail(f"db09:{e}")
+        send(f"캘린더 갱신 실패 — DB-09 오류({e})")
+        return
+    episodes = sorted(d for d, e in entries.items() if e.kind == settings.KIND_EPISODE)
+    head = f"#{entries[episodes[0]].number:03d}({episodes[0].isoformat()})" if episodes else "없음"
+    logger.info(
+        f"[Calendar] 기준 예약일시 · {day0.isoformat()}~{end.isoformat()} 본편 {len(episodes)}일 · 다음 {head} · "
+        + " ".join(f"{k}={v}" for k, v in counts.items()) + f" · mode={settings.MODE}"
+    )
+
+
 def body(log: RunLog, today: date | None = None) -> None:
     day0 = today or today_kst()
+    if settings.CALENDAR_SOURCE == "schedule":
+        body_schedule(log, day0)
+        return
     try:
         anchor = ledger.last_published()
     except notion.NotionError as e:

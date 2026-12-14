@@ -13,11 +13,13 @@ import os
 import sys
 from datetime import date
 
-VERSION = "1.1.0"  # 1.1.0: DN2026_0119 Zero-Touch 매일 발행(금 휴재) 상수·Variable
+VERSION = "1.2.0"  # 1.2.0: 캘린더 기준(예약일시/기준점) 선택 · 1.1.0: DN2026_0119 Zero-Touch 매일 발행(금 휴재)
 
 logger = logging.getLogger(__name__)
 
 MODES = ("dry_run", "shadow", "live")
+# 운영 캘린더 기준. schedule = DB-05 예약일시(주3회 등 실제 게시일) · anchor = 매일 연재 가정(기준점, 이전 방식)
+CALENDAR_SOURCES = ("schedule", "anchor")
 
 
 def _env(name: str, default: str = "") -> str:
@@ -48,6 +50,16 @@ def parse_anchor(raw: str | None) -> tuple[int, date] | None:
         return int(no), date.fromisoformat(day.strip())
     except ValueError:
         return None
+
+
+def parse_calendar_source(raw: str | None) -> tuple[str, bool]:
+    """(기준, 경고 여부). 빈 값은 schedule, 모르는 값은 schedule + 경고."""
+    value = (raw or "").strip().lower()
+    if value == "":
+        return "schedule", False
+    if value in CALENDAR_SOURCES:
+        return value, False
+    return "schedule", True
 
 
 def parse_date(raw: str | None) -> date | None:
@@ -108,6 +120,10 @@ def _load() -> dict:
         "SCHEDULE_ANCHOR_INVALID": bool(_env("PAGE76_SCHEDULE_ANCHOR"))
         and parse_anchor(_env("PAGE76_SCHEDULE_ANCHOR")) is None,
         "CALENDAR_HORIZON_DAYS": _env_int("PAGE76_CALENDAR_HORIZON_DAYS", 21, 7, 60),
+        "CALENDAR_SOURCE": parse_calendar_source(_env("PAGE76_CALENDAR_SOURCE"))[0],
+        "CALENDAR_SOURCE_INVALID": parse_calendar_source(_env("PAGE76_CALENDAR_SOURCE"))[1],
+        # schedule 기준에서 완결 회 뒤 휴재 콘텐츠 행(요약·투표·티저)을 만들지. 기본 끔
+        "SCHEDULE_HIATUS": _env_bool("PAGE76_SCHEDULE_HIATUS"),
         # ── Graph ────────────────────────────────────────────
         # v25.0: 만료 2028-07-29 (fb-page-publisher 와 동일)
         "GRAPH_VERSION": graph_version,

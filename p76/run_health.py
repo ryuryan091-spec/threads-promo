@@ -35,7 +35,7 @@ from p76 import cli, graph, ledger, notion, novel_calendar, novel_store, setting
 from p76.notify import send
 from p76.runlog import RunLog
 
-VERSION = "1.2.1"  # 1.2.1: H4 를 토큰 권한 실점검으로 — 댓글 권한이 없으면 매일 WARN
+VERSION = "1.2.2"  # 1.2.2: 예약일시 기준이면 게시 없는 날 H6 OK · 1.2.1: H4 를 토큰 권한 실점검으로 — 댓글 권한이 없으면 매일 WARN
 # 1.2.0: DN2026_0124 H-N4 기대 회차 행 누락 감지 · H-N1 제1화 D-3 이내 비정본 FAIL
 # 1.1.0: DN2026_0119 사건 소설 감시 H-N1·H-N2·H-N4·H-N5 + 일일 요약 (DSN-P76-NOVEL-003 §9)
 
@@ -156,6 +156,14 @@ def h6_h7(today: date) -> list[Check]:
     except notion.NotionError as e:
         return [Check("H6", WARN, f"db09:{e}")]
     if row is None:
+        if settings.CALENDAR_SOURCE == "schedule":
+            # 예약일시 기준이면 게시 없는 날은 행이 없는 게 정상. 오늘 예약된 회차가 있을 때만 누락
+            try:
+                planned = ledger.scheduled_episodes(today, today)
+            except notion.NotionError as e:
+                return [Check("H6", WARN, f"db05:{e}")]
+            if not planned:
+                return [Check("H6", OK)]
         return [Check("H6", WARN, "calendar_row_missing")]
     kind = notion.select(row, settings.C_KIND)
     out = []

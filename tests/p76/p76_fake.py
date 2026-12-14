@@ -98,7 +98,8 @@ class FakeNotion:
         return page
 
     def rows(self, db_id: str) -> list[dict]:
-        return [p for pid, p in self.pages.items() if self.page_db[pid] == db_id]
+        """휴지통으로 보낸(archived) 페이지는 빼고."""
+        return [p for pid, p in self.pages.items() if self.page_db[pid] == db_id and not p.get("archived")]
 
     # 값 읽기 도우미
     @staticmethod
@@ -159,6 +160,9 @@ class FakeNotion:
             return {"results": [{"rich_text": {"plain_text": text}}], "has_more": False}
         if method == "PATCH" and parts[0] == "pages":
             page = self.pages[parts[1]]
+            if "archived" in body:
+                page["archived"] = bool(body["archived"])
+                return page
             for name, value in body["properties"].items():
                 kind = page["properties"][name]["type"]
                 page["properties"][name] = {"id": name, "type": kind, **_write_to_read(kind, value)}
@@ -272,6 +276,8 @@ BASE_ENV = {
     # 기본은 수동 실행(예약 cron 없음). 예약 실행 테스트는 env(PAGE76_SCHEDULE_CRON=...) 로 덮어쓴다
     "PAGE76_SCHEDULE_CRON": "",
     "PAGE76_MAX_LAG_MIN": "",
+    # 기존 테스트는 매일 연재 가정(기준점) 캘린더. 예약일시 기준 테스트는 env(PAGE76_CALENDAR_SOURCE="schedule")
+    "PAGE76_CALENDAR_SOURCE": "anchor",
 }
 
 
