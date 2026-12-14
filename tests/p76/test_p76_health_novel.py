@@ -15,7 +15,7 @@ TODAY = date(2026, 11, 12)
 EVENING = datetime(2026, 11, 12, 19, 0, tzinfo=notion.KST)
 MORNING = datetime(2026, 11, 12, 9, 10, tzinfo=notion.KST)
 SCOPES = ["pages_show_list", "business_management", "pages_read_engagement", "pages_manage_posts",
-          "public_profile"]
+          "public_profile", "pages_read_user_content"]
 
 
 def _token(**over):
@@ -31,7 +31,7 @@ def sent(monkeypatch):
 
 @pytest.fixture
 def novel_env(env, fake_notion, fake_graph, sent):
-    env(PAGE76_DB12_ID=DB12)
+    env(PAGE76_DB12_ID=DB12, PAGE76_EXPECTED_SCOPES=",".join(SCOPES))
     g = fake_graph
     g.handlers[("GET", f"{FAKE_PAGE_ID}?id,name,followers_count")] = FakeResp(200, {"id": "x", "followers_count": 1})
     g.handlers[("GET", "debug_token")] = _token()
@@ -75,7 +75,7 @@ def hn_codes(log):
 
 
 def test_skip_without_db12(env, novel_env, sent, caplog):
-    env(PAGE76_DB12_ID="")
+    env(PAGE76_DB12_ID="", PAGE76_EXPECTED_SCOPES=",".join(SCOPES))
     caplog.set_level("INFO")
     log = run()
     assert log.status == "ok" and hn_codes(log) == []

@@ -12,7 +12,7 @@ from p76.runlog import RunLog
 
 TODAY = date(2026, 11, 12)
 SCOPES = ["pages_show_list", "business_management", "pages_read_engagement", "pages_manage_posts",
-          "public_profile"]
+          "public_profile", "pages_read_user_content"]
 
 
 # ── T1-12 ────────────────────────────────────────────────
@@ -45,8 +45,9 @@ def test_empty_workflow_variables_use_defaults(env):
 
 # ── T1-13 health ─────────────────────────────────────────
 @pytest.fixture
-def health_env(fake_notion, fake_graph):
+def health_env(fake_notion, fake_graph, env):
     g = fake_graph
+    env(PAGE76_EXPECTED_SCOPES=",".join(SCOPES))  # H2 는 정확 집합 비교 — 테스트 토큰 권한을 기대값으로 둔다
     g.handlers[("GET", f"{FAKE_PAGE_ID}?id,name,followers_count")] = FakeResp(200, {"id": "x", "followers_count": 10})
     g.handlers[("GET", "debug_token")] = FakeResp(200, {"data": {"is_valid": True, "type": "PAGE", "expires_at": 0,
                                                                  "scopes": SCOPES}})
@@ -84,6 +85,31 @@ def test_t1_13_scope_drift(health_env, scopes, code):
     g.handlers[("GET", "debug_token")] = FakeResp(200, {"data": {"is_valid": True, "type": "PAGE", "expires_at": 0,
                                                                  "scopes": scopes}})
     assert code in health_codes().codes
+
+
+def test_h4_comment_scope_missing_is_flagged(health_env, env):
+    """모더레이션이 댓글을 못 읽는 상태(pages_read_user_content 없음)를 매일 점검이 드러낸다.
+
+    2026-11-26~66회 연속 read_failed(code=10) 동안 workflow 는 초록이었다.
+    """
+    _, g = health_env
+    without = [s for s in SCOPES if s != "pages_read_user_content"]
+    env(PAGE76_EXPECTED_SCOPES=",".join(without))
+    g.handlers[("GET", "debug_token")] = FakeResp(200, {"data": {"is_valid": True, "type": "PAGE", "expires_at": 0,
+                                                                 "scopes": without}})
+    log = health_codes()
+    assert "H4:scope_missing:pages_read_user_content" in log.codes
+    assert log.status == "degraded"  # FAIL 이 아니라 WARN — 실행은 계속된다
+
+
+def test_h4_manage_engagement_also_counts(health_env, env):
+    """숨김 권한(pages_manage_engagement)만 있어도 H4 는 통과한다."""
+    _, g = health_env
+    scopes = [s for s in SCOPES if s != "pages_read_user_content"] + ["pages_manage_engagement"]
+    env(PAGE76_EXPECTED_SCOPES=",".join(scopes))
+    g.handlers[("GET", "debug_token")] = FakeResp(200, {"data": {"is_valid": True, "type": "PAGE", "expires_at": 0,
+                                                                 "scopes": scopes}})
+    assert not any(c.startswith("H4:") for c in health_codes().codes)
 
 
 def test_t1_13_schema_mismatch(health_env):

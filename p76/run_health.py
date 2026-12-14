@@ -6,7 +6,7 @@ p76/run_health.py
   H1 페이지 접근        GET /{page-id}                      실패 → FAIL(최우선, 두 레포 토큰 교체 안내)
   H2 토큰 정보          debug_token: 유효·PAGE·만료 없음·권한  권한 누락·추가 모두 WARN (SEC C-01)
   H3 인사이트 지표      PAGE76_INSIGHTS_METRICS 가 있을 때만   read_insights 없으면 SKIP
-  H4 댓글 권한          (모더레이션 미구현 — 권한 발급 후)     SKIP
+  H4 댓글 권한          토큰 권한에 pages_read_user_content 가 없으면 WARN (모더레이션 불가)
   H5 노션 스키마        DB-05(읽기 속성)·DB-08·DB-09·DB-11      불일치 → FAIL
   H6 휴재 중 본편 승인  오늘 DB-09 ≠ 본편 AND DB-05 승인 행      WARN
   H7 예약 작업 누락     오늘 DB-09 = 본편 #N AND DB-05 에 #N 없음 WARN
@@ -35,7 +35,8 @@ from p76 import cli, graph, ledger, notion, novel_calendar, novel_store, setting
 from p76.notify import send
 from p76.runlog import RunLog
 
-VERSION = "1.2.0"  # 1.2.0: DN2026_0124 H-N4 기대 회차 행 누락 감지 · H-N1 제1화 D-3 이내 비정본 FAIL
+VERSION = "1.2.1"  # 1.2.1: H4 를 토큰 권한 실점검으로 — 댓글 권한이 없으면 매일 WARN
+# 1.2.0: DN2026_0124 H-N4 기대 회차 행 누락 감지 · H-N1 제1화 D-3 이내 비정본 FAIL
 # 1.1.0: DN2026_0119 사건 소설 감시 H-N1·H-N2·H-N4·H-N5 + 일일 요약 (DSN-P76-NOVEL-003 §9)
 
 logger = logging.getLogger(__name__)
@@ -54,6 +55,7 @@ HN4_LOOKBACK_HOURS = 24      # H-N4·요약: DB-11 최근 24시간
 HN4_TARGET_DAYS = 3          # H-N4: 게시예정일 오늘~D+3
 HN5_EXPIRY_DAYS = 14         # H-N5: 만료 D-14
 TOKEN_HINT_HIDS = ("H1", "H2", "H-N5")  # 토큰 교체 안내를 붙이는 항목(사람 조치 문구는 이것만)
+COMMENT_SCOPES = ("pages_read_user_content", "pages_manage_engagement")  # 댓글 읽기/숨김 중 하나라도 있으면 가능
 URGENT_HIDS = TOKEN_HINT_HIDS + ("H-N1", "H-N4")  # H-N1 은 FAIL(제1화 D-3 이내)일 때만 긴급
 HN_MAX_GLOBAL_INDEX = 400    # 기대 회차 계산 안전 상한(전역 회차 번호)
 
@@ -114,6 +116,20 @@ def h3_insights(latest_feed_id: str) -> Check:
         return Check("H3", SKIP, "no_post")
     _, codes = graph.post_insights(latest_feed_id, settings.INSIGHTS_METRICS)
     return Check("H3", WARN if codes else OK, ";".join(codes)[:200])
+
+
+def h4_comments(token_data: dict | None) -> Check:
+    """H4 댓글 권한 — 모더레이션(p76-moderate)이 실제로 댓글을 읽을 수 있는지 토큰 권한으로 본다.
+
+    p76-moderate 는 댓글 읽기 실패를 degraded 로만 남기므로 워크플로는 초록으로 보인다
+    (2026-11-26~66회 연속 read_failed, code=10). debug_token(H2) 결과만 쓰므로 Graph 호출을 더 하지 않는다.
+    """
+    if not token_data:
+        return Check("H4", SKIP, "token_info_unavailable")
+    scopes = set(token_data.get("scopes") or [])
+    if scopes & set(COMMENT_SCOPES):
+        return Check("H4", OK, "")
+    return Check("H4", WARN, f"scope_missing:{COMMENT_SCOPES[0]}")
 
 
 def h5_schema() -> list[Check]:
@@ -376,7 +392,7 @@ def body(log: RunLog, today: date | None = None, now: datetime | None = None) ->
     except notion.NotionError:
         pass
     checks.append(h3_insights(latest_feed) if checks[0].level == OK else Check("H3", SKIP, "page_unreachable"))
-    checks.append(Check("H4", SKIP, "moderation_not_enabled"))
+    checks.append(h4_comments(token_data) if checks[0].level == OK else Check("H4", SKIP, "page_unreachable"))
     checks += h5_schema()
     checks += h6_h7(day0)
     checks.append(hn5_token(token_data, now) if checks[0].level == OK else Check("H-N5", SKIP, "page_unreachable"))
