@@ -11,7 +11,8 @@ read_insights 가 생기면 Variable PAGE76_INSIGHTS_METRICS 로 조회·고유�
 
   대상  : 페이지 게시물 목록(GET /{page-id}/posts)에서 게시 후 1·3·7일인 날의 게시물.
           반수동 운영이라 DB-05 에 발행일시·피드 ID 가 없어 원장 대신 페이지를 기준으로 삼는다.
-          게시일(KST) → 회차는 DB-09 캘린더 행, 없으면 운영 계획 기준점(PAGE76_SCHEDULE_ANCHOR)으로 맞춘다.
+          게시일(KST) → 회차는 DB-09 캘린더 행, 없으면 운영 계획 기준점(PAGE76_SCHEDULE_ANCHOR)으로 맞춘다
+          (기준점은 PAGE76_CALENDAR_SOURCE=anchor 일 때만).
           회차는 영상(릴스)으로 게시한다(회장 확인 2026-10-28). 하루 중 가장 이른 게시물을 그 날 회차로 본다
           (사진·영상 무관, 여럿이면 multi_post 코드). 릴스 조회수는 엔드포인트 미확정(F-04)이라 빈칸.
   키    : #022-D3 (본편) · H2026-11-10-D1 (휴재 콘텐츠) · P2026-10-27-D1 (회차를 못 맞춘 게시물)
@@ -30,7 +31,7 @@ from p76 import calendar_plan, cli, graph, ledger, notion, safety, settings
 from p76.notify import send
 from p76.runlog import RunLog
 
-VERSION = "1.2.1"
+VERSION = "1.2.2"  # 1.2.2: 예약일시 기준이면 기준점 계산 안 씀
 
 logger = logging.getLogger(__name__)
 
@@ -70,9 +71,11 @@ def _kst_midnight(day: date) -> int:
 
 
 def day_plans(since: date, until: date) -> dict[date, DayPlan]:
-    """게시일 → 회차. DB-09 행이 우선(회장 수정 반영), 빈 날은 운영 계획 기준점으로 계산."""
+    """게시일 → 회차. DB-09 행이 우선(회장 수정 반영), 빈 날은 운영 계획 기준점으로 계산.
+    캘린더 기준이 예약일시(schedule)면 기준점 계산을 쓰지 않는다 — 게시 없는 날의 다른 게시물(사건 소설 등)을
+    수사일지 회차로 묶지 않도록."""
     out: dict[date, DayPlan] = {}
-    if settings.SCHEDULE_ANCHOR is not None:
+    if settings.SCHEDULE_ANCHOR is not None and settings.CALENDAR_SOURCE == "anchor":
         no, day = settings.SCHEDULE_ANCHOR
         if day <= until:
             horizon = (until - max(since, day)).days + 1

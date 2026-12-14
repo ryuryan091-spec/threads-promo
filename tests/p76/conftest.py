@@ -12,7 +12,7 @@ def env(monkeypatch):
 
     def apply(**overrides: str) -> None:
         for key in list(BASE_ENV) + ["PAGE76_EXPECTED_SCOPES", "PAGE76_INSIGHTS_METRICS", "PAGE76_HIATUS_DAYS",
-                                   "PAGE76_SCHEDULE_ANCHOR"]:
+                                   "PAGE76_SCHEDULE_ANCHOR", "PAGE76_SCHEDULE_HIATUS"]:
             monkeypatch.delenv(key, raising=False)
         for key, value in {**BASE_ENV, **overrides}.items():
             monkeypatch.setenv(key, value)

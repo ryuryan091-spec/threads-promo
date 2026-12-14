@@ -55,6 +55,8 @@ jobs:
           PAGE76_TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_ALERT_CHAT_ID }}
           PAGE76_HIATUS_DAYS: ${{ vars.PAGE76_HIATUS_DAYS }}
           PAGE76_SCHEDULE_ANCHOR: ${{ vars.PAGE76_SCHEDULE_ANCHOR }}
+          PAGE76_CALENDAR_SOURCE: ${{ vars.PAGE76_CALENDAR_SOURCE }}
+          PAGE76_SCHEDULE_HIATUS: ${{ vars.PAGE76_SCHEDULE_HIATUS }}
           PAGE76_SCHEDULE_CRON: ${{ github.event.schedule }}
           PAGE76_MAX_LAG_MIN: ${{ vars.PAGE76_MAX_LAG_MIN }}
         run: python -m p76.run_calendar
