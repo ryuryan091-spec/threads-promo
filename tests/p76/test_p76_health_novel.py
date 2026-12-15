@@ -271,3 +271,21 @@ def test_hn1_due_not_repeated(novel_env, env, case):
     else:
         _set_state(fake, "N1-BIBLE", S.NS_HELD if case == "past_start" else S.NS_DISCARDED)
     assert "H-N1:bible_not_canon_due" not in run(MORNING).codes
+
+
+# ── 1.2.3: H-N4 누락은 생성 시작일이 지난 회차만 (프라이데이 원장 감시 기준일 불일치 오탐, 1안) ──
+@pytest.mark.parametrize(("now", "stalled"), [
+    (MORNING, False),                       # 11-12 = S1E4(게시 11-15) 생성 시작일 당일 — 아직 행이 없어도 정상
+    (MORNING + timedelta(days=1), True),    # 11-13 = 생성 시작일 다음 날에도 없으면 누락
+])
+def test_hn4_missing_only_after_generation_start(novel_env, env, sent, now, stalled):
+    fake, _ = novel_env
+    env(PAGE76_DB12_ID=DB12, PAGE76_NOVEL_START=(TODAY - timedelta(days=1)).isoformat())  # 11-11 E1 · 11-12 E2 · 11-14 E3 · 11-15 E4
+    ep(fake, 3, TODAY + timedelta(days=2), S.NS_APPROVED)
+    run_row(fake, now - timedelta(hours=2), writes=0)
+    log = run(now)
+    assert ("H-N4:novel_stalled" in log.codes) is stalled, log.codes
+    if stalled:
+        msg = next(m for m, _ in sent if "H-N4" in m)
+        assert "S1E4@11-15=missing" in msg
+    assert fake.writes() == []
