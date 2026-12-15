@@ -17,6 +17,7 @@ p76/run_health.py
   H-N2 내일 회차 미준비  KST 18시 이후 AND 내일 게시예정 회차 ∉ {승인·발행예고·게시완료} WARN(정보)
   H-N4 소설 산출 정체    DB-11 24시간 novel 실행 ≥1 전부 쓰기 0 AND 오늘~D+3 회차가 승인 이전  FAIL(경보, RC-3)
                         └ 일정상 오늘~D+3 회차 행이 DB-12 에 없으면 missing 으로 포함(DN2026_0124)
+                          단 생성 시작일(run_novel 과 같은 D-3·버퍼 규칙)이 오늘 이전인 회차만 — 생성 창이 열린 당일은 제외
   H-N5 토큰 만료 임박    debug_token is_valid=false 또는 expires_at>0 이고 14일 이내          FAIL(경보, 사람 조치)
   일일 요약             DB-12 상태별 행 수·오늘/내일 회차 상태·이번 달 비용·DB-11 24시간 상태 건수 (정보)
 
@@ -35,7 +36,7 @@ from p76 import cli, graph, ledger, notion, novel_calendar, novel_store, setting
 from p76.notify import send
 from p76.runlog import RunLog
 
-VERSION = "1.2.2"  # 1.2.2: 예약일시 기준이면 게시 없는 날 H6 OK · 1.2.1: H4 를 토큰 권한 실점검으로 — 댓글 권한이 없으면 매일 WARN
+VERSION = "1.2.3"  # 1.2.3: H-N4 누락은 생성 시작일이 지난 회차만(감시 기준일 오탐 제거) · 1.2.2: 예약일시 기준이면 게시 없는 날 H6 OK · 1.2.1: H4 를 토큰 권한 실점검으로 — 댓글 권한이 없으면 매일 WARN
 # 1.2.0: DN2026_0124 H-N4 기대 회차 행 누락 감지 · H-N1 제1화 D-3 이내 비정본 FAIL
 # 1.1.0: DN2026_0119 사건 소설 감시 H-N1·H-N2·H-N4·H-N5 + 일일 요약 (DSN-P76-NOVEL-003 §9)
 
@@ -278,9 +279,21 @@ def recent_runs(now: datetime) -> list[dict]:
     return out
 
 
+def _generation_start(n: int, m: int, publish_day: date, shifts: tuple[date, ...]) -> date:
+    """회차 원고 생성 시작일 — run_novel.episode_due_for_generation 과 같은 규칙(게시일 D-3, 버퍼 회차는 제1화 D-3)."""
+    start = publish_day - timedelta(days=S.NOVEL_EPISODE_LEAD_DAYS)
+    if m <= S.NOVEL_BUFFER_EPISODES:
+        first = _season_start(n, shifts)
+        if first is not None:
+            start = min(start, first - timedelta(days=S.NOVEL_EPISODE_LEAD_DAYS))
+    return start
+
+
 def _missing_episodes(rows: list[dict], today: date, until: date) -> list[str]:
     """DN2026_0124 D3: 일정(novel_calendar)상 오늘~until 에 게시될 회차인데 DB-12 에 행이 없으면 '누락'.
-    연재 일시 정지(CONTROL 'paused')·NOVEL_START 미설정이면 판정하지 않는다."""
+    연재 일시 정지(CONTROL 'paused')·NOVEL_START 미설정이면 판정하지 않는다.
+    1.2.3: 생성 시작일이 오늘 이전(최소 1일 경과)인 회차만 본다. run_novel 은 예약 시각 기준 '오늘'로 생성하므로
+    예약 지연이 있으면 생성 창이 열린 당일(실제 시각 기준)에는 아직 행이 없는 것이 정상이다(오탐 5회, 11-28~12-14)."""
     if S.NOVEL_START is None or "paused" in _control_data(rows):
         return []
     shifts = _shifts(rows)
@@ -293,6 +306,8 @@ def _missing_episodes(rows: list[dict], today: date, until: date) -> list[str]:
         if d < today:
             continue
         n, m = (k - 1) // S.NOVEL_EPISODES + 1, (k - 1) % S.NOVEL_EPISODES + 1
+        if _generation_start(n, m, d, shifts) >= today:
+            continue
         if (n, m) not in have:
             out.append(f"S{n}E{m}@{d:%m-%d}=missing")
     return out
