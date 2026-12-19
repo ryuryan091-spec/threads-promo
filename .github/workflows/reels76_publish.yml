@@ -1,0 +1,81 @@
+# [활성화 방법] 이 파일은 PR 검토용 사본이다. GitHub App 연결에 workflows 권한이 없어
+#   .github/workflows/ 경로로 직접 푸시할 수 없었다(bullbear_publish.yml 선례).
+#   저장소 관리자가 이 파일을 .github/workflows/p76_reels_publish.yml 로 이동(내용 그대로)하면
+#   워크플로가 활성화된다.
+# 사건파일76 릴스 — Drive 사건파일76-Reels_Inbox → FB 사건파일76 페이지 (신규 얇은 브릿지)
+# 기존 파일 수정 0. workflow_dispatch 전용(스케줄 없음). dry_run 기본.
+# 근거: work/p76-reels/design-v1.0.md §5
+#   - 입력 file_id(mp4) · meta_id(meta.json) 는 Drive 파일 ID — 피클이 게시 직전 해당 2파일에만
+#     anyoneWithLink(reader) 를 걸고, 워크플로는 uc?export=download 로 내려받는다(게시 후 공유 회수).
+#   - Secret 은 기존 FACE_PAGE76_ID / FACE_PAGE76_TOKEN 만 쓴다(다른 페이지의 토큰은 참조하지 않는다).
+#   - live 는 inputs.mode=live 이고 Variable P76_REELS_ENABLED=true 일 때만.
+#   - 원장은 artifacts/p76reels/ledger.json 을 Actions cache 로 실행 간 보존한다.
+#   - 공개 로그에는 상태·코드·회차만 남긴다(캡션·토큰·메타 원문 없음).
+name: 📘 p76-reels-publish
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "dry_run=검증만(쓰기 없음) / live=게시 (Variable P76_REELS_ENABLED=true 필요)"
+        type: choice
+        options: [dry_run, live]
+        default: dry_run
+      file_id:
+        description: "Drive mp4 파일 ID (사건파일76-Reels_Inbox)"
+        required: true
+        type: string
+      meta_id:
+        description: "Drive meta.json 파일 ID"
+        required: true
+        type: string
+      reconcile_video_id:
+        description: "이전 확인필요 건 video_id 재확인(선택, 쓰기 없음)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: p76-reels-publish
+  cancel-in-progress: false   # 업로드 중 실행을 끊지 않는다
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683      # v4.2.2 (p76_novel_publish.yml 과 동일)
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065   # v5.6.0
+        with:
+          python-version: "3.12"
+      - name: Install ffmpeg (ffprobe)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Restore p76-reels ledger
+        uses: actions/cache/restore@v4
+        with:
+          path: artifacts/p76reels/ledger.json
+          key: p76reels-ledger-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: p76reels-ledger-
+      - name: Publish p76 reel
+        env:
+          P76_REELS_ENABLED: ${{ vars.P76_REELS_ENABLED || 'false' }}
+          P76_REELS_DRY_RUN: ${{ inputs.mode == 'live' && 'false' || 'true' }}
+          P76_REELS_FILE_ID: ${{ inputs.file_id }}
+          P76_REELS_META_ID: ${{ inputs.meta_id }}
+          P76_REELS_RECONCILE_VIDEO_ID: ${{ inputs.reconcile_video_id }}
+          P76_REELS_LEDGER_PATH: artifacts/p76reels/ledger.json
+          FACE_PAGE76_ID: ${{ secrets.FACE_PAGE76_ID }}
+          FACE_PAGE76_TOKEN: ${{ secrets.FACE_PAGE76_TOKEN }}
+        run: python scripts/p76_reels_publish.py
+      - name: Save p76-reels ledger
+        if: always() && hashFiles('artifacts/p76reels/ledger.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: artifacts/p76reels/ledger.json
+          key: p76reels-ledger-${{ github.run_id }}-${{ github.run_attempt }}
