@@ -737,6 +737,25 @@ SHORTS_SCRIPT_ATTEMPTS = 3        # 대본 생성 최대 시도
 #   (effort)은 그대로 두고, p76 원고와 같은 16000 으로 두 배 여유를 둔다. 필요하면 env 로 조절한다.
 SHORTS_SCRIPT_MAX_TOKENS = _int_env("SHORTS_SCRIPT_MAX_TOKENS", 16000)
 SHORTS_SCRIPT_TIMEOUT_SEC = 180
+# 2순위(리팩토링): 응답이 max_tokens 에서 잘린 뒤 재시도에서 쓸 effort 하향 사다리.
+#   공식 문서(Effort · Adaptive thinking): Claude Sonnet 5 의 effort 기본값은 high 이고, 요청 본문의
+#   output_config.effort 로 low·medium·high·xhigh·max 를 지정한다. effort 를 낮추면 사고 깊이와 전체 출력이
+#   함께 줄어 max_tokens 안에 대본이 들어올 여지가 커진다(문서: 사고가 한도를 채우면 effort 를 낮춘다).
+#   첫 시도는 지금처럼 파라미터를 보내지 않는다(모델 기본값 high 유지).
+#   Variables SHORTS_SCRIPT_EFFORT_LADDER (쉼표 목록, 기본 "medium,low"). 잘림 1회 → 첫 값,
+#   2회 → 다음 값, 그 뒤에는 마지막 값을 유지한다. effort 를 받지 않는 모델로 CLAUDE_MODEL 을 바꾼다면
+#   이 사다리를 비우지 말고 그 모델이 받는 단계로 맞춘다(모르는 단계는 무시되고 남는 값이 없으면 기본값).
+SHORTS_SCRIPT_EFFORT_LEVELS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+
+
+def _effort_ladder_env(name: str, default: str) -> tuple[str, ...]:
+    """쉼표 목록 Variable → 알려진 effort 단계만 남긴 튜플. 비었거나 모두 틀리면 기본값."""
+    raw = os.environ.get(name, "").strip() or default
+    valid = tuple(x.strip().lower() for x in raw.split(",") if x.strip().lower() in SHORTS_SCRIPT_EFFORT_LEVELS)
+    return valid or tuple(default.split(","))
+
+
+SHORTS_SCRIPT_EFFORT_LADDER: tuple[str, ...] = _effort_ladder_env("SHORTS_SCRIPT_EFFORT_LADDER", "medium,low")
 SHORTS_TTS_ATTEMPTS = 2
 
 # 게시 시간대(KST)와 편간 간격
