@@ -521,7 +521,7 @@ class TestScriptContract:
     def test_write_script_without_contract_is_v17(self, monkeypatch):
         seen = {}
 
-        def fake(api_key, prompt, character="EDT"):
+        def fake(api_key, prompt, character="EDT", **kwargs):
             seen["prompt"] = prompt
             return _goc_raw()
 
@@ -537,7 +537,7 @@ class TestScriptContract:
         outputs = [_goc_raw(), _goc_raw() | {"continuity": {"summary": SUMMARY, "thread_action": "OPEN",
                                                             "thread_text": THREAD}}]
 
-        def fake(api_key, prompt, character="EDT"):
+        def fake(api_key, prompt, character="EDT", **kwargs):
             prompts.append(prompt)
             return outputs.pop(0)
 
@@ -1374,7 +1374,7 @@ class TestBetaContentFixes:
     def test_write_script_passes_mood_and_day(self, monkeypatch):
         seen = {}
 
-        def fake(api_key, prompt, character="EDT"):
+        def fake(api_key, prompt, character="EDT", **kwargs):
             seen["prompt"] = prompt
             return _goc_raw() | {"hook": "모두가 놓친 신호"}
 
@@ -1604,7 +1604,7 @@ class TestL_StyleRulePrecheck:
         bad = self._raw_with(4, "낮게 내려와 거리의 불빛을 하나하나 눈에 담는 것 그것이 나의 일이다")
         calls = []
 
-        def fake(api_key, prompt, character="EDT"):
+        def fake(api_key, prompt, character="EDT", **kwargs):
             calls.append(prompt)
             return bad
 
@@ -1619,7 +1619,7 @@ class TestL_StyleRulePrecheck:
         bad = self._raw_with(4, "낮게 내려와 거리의 불빛을 하나하나 눈에 담는 것 그것이 나의 일이다")
         seq = [bad, _goc_raw()]
 
-        def fake(api_key, prompt, character="EDT"):
+        def fake(api_key, prompt, character="EDT", **kwargs):
             return seq.pop(0)
 
         monkeypatch.setattr(script_writer, "_call_claude", fake)
@@ -1633,7 +1633,7 @@ class TestL_StyleRulePrecheck:
         hard_raw = self._raw_with(0, "짧다")
         seq = [hard_raw, soft_raw, script_writer.ScriptError("Claude API 529: overloaded")]
 
-        def fake(api_key, prompt, character="EDT"):
+        def fake(api_key, prompt, character="EDT", **kwargs):
             item = seq.pop(0)
             if isinstance(item, Exception):
                 raise item
@@ -1660,7 +1660,7 @@ class TestL_StyleRulePrecheck:
         # 소프트 + 하드(주말 '오늘 시장')가 함께 남으면 끝까지 막는다
         bad = self._raw_with(4, "그것이 나의 일이다 오늘 시장은 조용히 숨을 고르는 하루였다고")
 
-        def fake(api_key, prompt, character="EDT"):
+        def fake(api_key, prompt, character="EDT", **kwargs):
             return bad
 
         monkeypatch.setattr(script_writer, "_call_claude", fake)

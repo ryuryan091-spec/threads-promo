@@ -130,7 +130,7 @@ def test_tts_failure_skips_paid_image_generation(monkeypatch, tmp_path):
 def test_retry_prompt_accumulates_previous_violations(monkeypatch):
     prompts = []
     monkeypatch.setattr(script_writer, "_call_claude",
-                        lambda key, prompt, character: prompts.append(prompt) or {})
+                        lambda key, prompt, character, **kwargs: prompts.append(prompt) or {})
     seq = iter([["위반A(REG-04)"], ["위반B(길이)"], ["위반A(REG-04)"]])
     monkeypatch.setattr(script_writer, "validate", lambda *a, **k: next(seq))
     with pytest.raises(script_writer.ScriptError):

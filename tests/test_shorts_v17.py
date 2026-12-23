@@ -264,7 +264,7 @@ class TestScript:
         bad = _valid_raw(hook="짧다")
         calls = []
 
-        def fake(api_key, prompt, character="EDT"):
+        def fake(api_key, prompt, character="EDT", **kwargs):
             calls.append(prompt)
             return bad if len(calls) == 1 else _valid_raw()
 
@@ -277,7 +277,8 @@ class TestScript:
         assert s.caption.endswith(config.SHORTS_AI_NOTICE)
 
     def test_write_script_exhausts(self, monkeypatch):
-        monkeypatch.setattr(script_writer, "_call_claude", lambda k, p, c="EDT": _valid_raw(hook="짧다"))
+        monkeypatch.setattr(script_writer, "_call_claude",
+                            lambda k, p, c="EDT", **k_: _valid_raw(hook="짧다"))
         with pytest.raises(script_writer.ScriptError):
             script_writer.write_script("k", content_id="sv-20261005-1", fmt="F1",
                                        mood=mood_source.Mood("none"))
@@ -316,7 +317,7 @@ class TestScriptRetryHardening:
     def test_truncated_retry_adds_hint_and_prompt_stays_bounded(self, monkeypatch):
         calls = []
 
-        def fake(api_key, prompt, character="EDT"):
+        def fake(api_key, prompt, character="EDT", **kwargs):
             calls.append(prompt)
             if len(calls) == 1:
                 raise script_writer.ScriptTruncatedError(
@@ -337,7 +338,7 @@ class TestScriptRetryHardening:
         bad["closing"] = long_closing
         calls = []
 
-        def fake(api_key, prompt, character="EDT"):
+        def fake(api_key, prompt, character="EDT", **kwargs):
             calls.append(prompt)
             return bad if len(calls) == 1 else _valid_raw()
 
@@ -363,6 +364,262 @@ class TestScriptRetryHardening:
         prompt = script_writer._retry_prompt("base", seen, False)
         assert "위반0" in prompt and "위반19" not in prompt
         assert len(prompt) < len("base") + script_writer.RETRY_ITEM_MAX_CHARS * script_writer.RETRY_SEEN_MAX + 200
+
+
+class TestScriptRefactorRetryPatchEffort:
+    """1~3순위 리팩토링: 부분 수정 재시도(멀티턴) · effort 단계 하향 · 관측성 로그."""
+
+    def test_patch_retry_sends_multiturn_messages(self, monkeypatch):
+        bad = _valid_raw(hook="짧다")
+        payloads = []
+        replies = [
+            {"content": [{"type": "text", "text": json.dumps(bad, ensure_ascii=False)}],
+             "stop_reason": "end_turn", "usage": {"input_tokens": 10, "output_tokens": 20}},
+            {"content": [{"type": "text", "text": json.dumps(_valid_raw(), ensure_ascii=False)}],
+             "stop_reason": "end_turn", "usage": {"input_tokens": 30, "output_tokens": 40}},
+        ]
+
+        def fake_post(url, headers, json, timeout):
+            payloads.append(json)
+            resp = mock.Mock(status_code=200, text="")
+            resp.json.return_value = replies[len(payloads) - 1]
+            return resp
+
+        monkeypatch.setattr(script_writer.requests, "post", fake_post)
+        s = script_writer.write_script("k", content_id="sv-20261005-1", fmt="F1",
+                                       mood=mood_source.Mood("none"))
+        assert len(payloads) == 2
+        assert s.beats[0].narration == "방어선이 뚫리기 직전이다"
+        # 1차는 기존 단일 user 턴 · effort 파라미터/사고 파라미터 없음
+        assert [m["role"] for m in payloads[0]["messages"]] == ["user"]
+        assert "# 포맷:" in payloads[0]["messages"][0]["content"]
+        assert "output_config" not in payloads[0] and "thinking" not in payloads[0]
+        # 2차는 부분 수정 재시도: user(기본 프롬프트) → assistant(직전 JSON) → user(수정 지시)
+        msgs = payloads[1]["messages"]
+        assert [m["role"] for m in msgs] == ["user", "assistant", "user"]
+        assert msgs[0]["content"] == payloads[0]["messages"][0]["content"]
+        assert json.loads(msgs[1]["content"]) == bad
+        assert msgs[2]["content"].startswith("# 부분 수정 지시")
+        assert "훅 2자 — 8~14자 필요 (6자 부족)" in msgs[2]["content"]
+        assert "이미 통과한 필드" in msgs[2]["content"]
+        assert "output_config" not in payloads[1]
+
+    def test_patch_prompt_caps_seen_items(self):
+        seen = ["가" * 500] + [f"위반{i}" for i in range(20)]
+        prompt = script_writer._patch_prompt(seen)
+        assert prompt.startswith("# 부분 수정 지시")
+        assert "위반0" in prompt and "위반19" not in prompt
+        assert len(prompt) < script_writer.RETRY_ITEM_MAX_CHARS * script_writer.RETRY_SEEN_MAX + 500
+
+    def test_truncated_retry_falls_back_to_full_regeneration(self, monkeypatch):
+        calls = []
+
+        def fake(api_key, prompt, character="EDT", **kwargs):
+            calls.append({"prompt": prompt, **kwargs})
+            if len(calls) == 1:
+                return _valid_raw(hook="짧다")
+            if len(calls) == 2:
+                raise script_writer.ScriptTruncatedError("응답이 출력 한도에서 잘림(max_tokens)")
+            return _valid_raw()
+
+        monkeypatch.setattr(script_writer, "_call_claude", fake)
+        s = script_writer.write_script("k", content_id="sv-20261005-1", fmt="F1",
+                                       mood=mood_source.Mood("none"))
+        assert len(calls) == 3 and len(s.beats) == script_writer.BEAT_COUNT
+        assert calls[0].get("effort") is None
+        # 2차: 부분 수정 재시도(전체 프롬프트 대신 patch 지시)
+        assert calls[1]["prev_raw"]["hook"] == "짧다" and calls[1]["base_prompt"]
+        assert calls[1]["prompt"].startswith("# 부분 수정 지시")
+        assert calls[1].get("effort") is None
+        # 3차: 잘림 뒤에는 직전 JSON 을 버리고 기본 프롬프트로 전체 재생성 + effort 한 단계 하향
+        assert calls[2].get("prev_raw") is None
+        assert calls[2]["prompt"].startswith("# 포맷:")
+        assert "직전 응답은 출력 한도" in calls[2]["prompt"]
+        assert calls[2].get("effort") == "medium"
+
+    def test_json_failure_clears_prev_raw_and_regenerates(self, monkeypatch):
+        calls = []
+
+        def fake(api_key, prompt, character="EDT", **kwargs):
+            calls.append({"prompt": prompt, **kwargs})
+            if len(calls) == 1:
+                return _valid_raw(hook="짧다")
+            if len(calls) == 2:
+                raise script_writer.ScriptError("JSON 파싱 실패")
+            return _valid_raw()
+
+        monkeypatch.setattr(script_writer, "_call_claude", fake)
+        script_writer.write_script("k", content_id="sv-20261005-1", fmt="F1",
+                                   mood=mood_source.Mood("none"))
+        assert calls[1].get("prev_raw") is not None
+        assert calls[2].get("prev_raw") is None
+        assert calls[2]["prompt"].startswith("# 포맷:") and "위반 사항" in calls[2]["prompt"]
+        assert calls[2].get("effort") is None
+
+    def test_effort_ladder_steps_down_on_repeated_truncation(self, monkeypatch, caplog):
+        monkeypatch.setattr(config, "SHORTS_SCRIPT_ATTEMPTS", 4)
+        efforts = []
+
+        def fake(api_key, prompt, character="EDT", **kwargs):
+            efforts.append(kwargs.get("effort"))
+            if len(efforts) < 4:
+                raise script_writer.ScriptTruncatedError("응답이 출력 한도에서 잘림(max_tokens)")
+            return _valid_raw()
+
+        monkeypatch.setattr(script_writer, "_call_claude", fake)
+        with caplog.at_level("WARNING", logger=script_writer.log.name):
+            s = script_writer.write_script("k", content_id="sv-20261005-1", fmt="F1",
+                                           mood=mood_source.Mood("none"))
+        assert efforts == [None, "medium", "low", "low"]
+        assert "다음 effort=medium" in caplog.text and "다음 effort=low" in caplog.text
+        assert len(s.beats) == script_writer.BEAT_COUNT
+
+    def test_effort_payload_and_usage_log_fields(self, monkeypatch, caplog):
+        seen = {}
+
+        class R:
+            status_code = 200
+            text = ""
+
+            def json(self):
+                return {
+                    "content": [{"type": "thinking", "thinking": "가" * 10},
+                                {"type": "text", "text": '{"hook": "x"}'}],
+                    "usage": {"input_tokens": 1200, "output_tokens": 3400},
+                    "stop_reason": "end_turn", "model": "claude-sonnet-5",
+                }
+
+        def fake_post(url, headers, json, timeout):
+            seen["payload"] = json
+            return R()
+
+        monkeypatch.setattr(script_writer.requests, "post", fake_post)
+        with caplog.at_level("INFO", logger=script_writer.log.name):
+            assert script_writer._call_claude("k", "p", "GOC", effort="medium") == {"hook": "x"}
+        assert seen["payload"]["output_config"] == {"effort": "medium"}
+        assert "thinking" not in seen["payload"]          # effort 는 output_config 안에만 둔다
+        for field in ("effort=medium", "input_tokens=1200", "output_tokens=3400", "stop_reason=end_turn",
+                      "max_tokens=", "blocks=thinking:1,text:1", "thinking_chars=10", "text_chars=13"):
+            assert field in caplog.text, field
+
+    def test_default_effort_omits_output_config(self, monkeypatch, caplog):
+        seen = {}
+
+        class R:
+            status_code = 200
+            text = ""
+
+            def json(self):
+                return {"content": [{"type": "text", "text": '{"hook": "x"}'}],
+                        "usage": {"input_tokens": 1, "output_tokens": 2}, "stop_reason": "end_turn"}
+
+        def fake_post(url, headers, json, timeout):
+            seen["payload"] = json
+            return R()
+
+        monkeypatch.setattr(script_writer.requests, "post", fake_post)
+        with caplog.at_level("INFO", logger=script_writer.log.name):
+            script_writer._call_claude("k", "p", "GOC")
+        assert "output_config" not in seen["payload"]   # 1차 시도는 모델 기본값(high) 유지
+        assert "effort=default" in caplog.text and "blocks=text:1" in caplog.text
+        assert "thinking_chars=0" in caplog.text
+
+    def test_effort_ladder_config(self):
+        assert config.SHORTS_SCRIPT_EFFORT_LADDER == ("medium", "low")
+        assert config.SHORTS_SCRIPT_EFFORT_LEVELS == ("low", "medium", "high", "xhigh", "max")
+
+
+class TestSoftLengthIssues:
+    """3순위: 미세 길이 오차는 소프트 — 하드 위반이 없으면 재시도 소진 뒤 경고와 함께 통과."""
+
+    def test_soft_length_tolerance_boundaries(self):
+        assert script_writer._is_soft_length_issue("훅 17자 — 8~14자 필요 (3자 초과)")
+        assert not script_writer._is_soft_length_issue("훅 18자 — 8~14자 필요 (4자 초과)")
+        assert script_writer._is_soft_length_issue("본문1 49자 — 25~48자 필요 (1자 초과)")
+        assert script_writer._is_soft_length_issue("본문1 53자 — 25~48자 필요 (5자 초과)")
+        assert not script_writer._is_soft_length_issue("본문1 54자 — 25~48자 필요 (6자 초과)")
+        assert script_writer._is_soft_length_issue("내레이션 합계 296자 — 300~400자 필요 (4자 부족)")
+        assert not script_writer._is_soft_length_issue("내레이션 합계 294자 — 300~400자 필요 (6자 부족)")
+        assert script_writer._is_soft_length_issue("캡션 205자 — 40~200자 필요 (5자 초과)")
+        assert not script_writer._is_soft_length_issue("캡션 206자 — 40~200자 필요 (6자 초과)")
+        # 길이 문구가 아닌 위반과 빈 문장은 하드
+        assert not script_writer._is_soft_length_issue("본문 5개 — 7개 필요")
+        assert not script_writer._is_soft_length_issue("훅 문장 없음")
+
+    def test_closing_38_is_soft_and_50_is_hard(self):
+        raw = _valid_raw()
+        raw["closing"] = raw["closing"] + "가나다라마바사아자차카타"     # 26 + 12 = 38자 (3자 초과)
+        issues = script_writer.validate(raw, hooks.HOOK_B)
+        assert issues == ["정리 38자 — 15~35자 필요 (3자 초과)"]
+        hard, soft = script_writer.split_issues(issues)
+        assert hard == [] and soft == issues
+
+        big = _valid_raw()
+        big["closing"] = _valid_raw()["closing"] + "가" * 24              # 26 + 24 = 50자 (15자 초과)
+        issues = script_writer.validate(big, hooks.HOOK_B)
+        assert "정리 50자 — 15~35자 필요 (15자 초과)" in issues
+        hard, soft = script_writer.split_issues(issues)
+        assert hard == issues and soft == []
+
+    def test_soft_length_exhausted_passes_with_warnings(self, monkeypatch):
+        bad = _valid_raw()
+        bad["closing"] = bad["closing"] + "가나다라마바사아자차카타"
+        calls = []
+
+        def fake(api_key, prompt, character="EDT", **kwargs):
+            calls.append(prompt)
+            return bad
+
+        monkeypatch.setattr(script_writer, "_call_claude", fake)
+        s = script_writer.write_script("k", content_id="sv-20261005-1", fmt="F1",
+                                       mood=mood_source.Mood("none"))
+        assert len(calls) == config.SHORTS_SCRIPT_ATTEMPTS          # 앞 시도는 부분 수정 재시도했다
+        assert calls[1].startswith("# 부분 수정 지시")
+        assert s.warnings == ("정리 38자 — 15~35자 필요 (3자 초과)",)
+        assert s.to_dict()["warnings"] == ["정리 38자 — 15~35자 필요 (3자 초과)"]
+
+    def test_soft_length_retried_then_valid(self, monkeypatch):
+        bad = _valid_raw()
+        bad["closing"] = bad["closing"] + "가나다라마바사아자차카타"
+        seq = [bad, _valid_raw()]
+        calls = []
+
+        def fake(api_key, prompt, character="EDT", **kwargs):
+            calls.append({"prompt": prompt, **kwargs})
+            return seq.pop(0)
+
+        monkeypatch.setattr(script_writer, "_call_claude", fake)
+        s = script_writer.write_script("k", content_id="sv-20261005-1", fmt="F1",
+                                       mood=mood_source.Mood("none"))
+        assert len(calls) == 2 and calls[1].get("prev_raw") is not None
+        assert s.warnings == () and "warnings" not in s.to_dict()
+
+    def test_large_length_error_still_raises(self, monkeypatch):
+        bad = _valid_raw()
+        bad["closing"] = _valid_raw()["closing"] + "가" * 24
+        monkeypatch.setattr(script_writer, "_call_claude", lambda k, p, c="EDT", **kw: bad)
+        with pytest.raises(script_writer.ScriptError):
+            script_writer.write_script("k", content_id="sv-20261005-1", fmt="F1",
+                                       mood=mood_source.Mood("none"))
+
+    def test_hard_violation_with_soft_length_still_raises(self, monkeypatch):
+        bad = _valid_raw()
+        bad["closing"] = bad["closing"] + "가나다라마바사아자차카타"
+        bad["body"][0] = "금리가 4퍼센트를 넘으며 시장 어깨를 누르고 있습니다"
+        issues = script_writer.validate(bad, hooks.HOOK_B)
+        hard, soft = script_writer.split_issues(issues)
+        assert any("숫자" in i for i in hard) and any("3자 초과" in i for i in soft)
+        monkeypatch.setattr(script_writer, "_call_claude", lambda k, p, c="EDT", **kw: bad)
+        with pytest.raises(script_writer.ScriptError):
+            script_writer.write_script("k", content_id="sv-20261005-1", fmt="F1",
+                                       mood=mood_source.Mood("none"))
+
+    def test_empty_line_is_hard_not_soft(self):
+        raw = _valid_raw()
+        raw["body"][0] = ""
+        issues = script_writer.validate(raw, hooks.HOOK_B)
+        hard, soft = script_writer.split_issues(issues)
+        assert any("본문1" in h and "25자 부족" in h for h in hard) and soft == []
 
 
 class TestLint:
@@ -1050,7 +1307,7 @@ class TestGocOnlyOnFacebook:
     def test_goc_write_script(self, monkeypatch):
         seen = {}
 
-        def fake(api_key, prompt, character="EDT"):
+        def fake(api_key, prompt, character="EDT", **kwargs):
             seen["prompt"], seen["character"] = prompt, character
             return _goc_raw()
 

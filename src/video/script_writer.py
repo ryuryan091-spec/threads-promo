@@ -141,6 +141,26 @@ RETRY_ITEM_MAX_CHARS = 140
 RETRY_SEEN_MAX = 12
 TRUNCATED_HINT = ("직전 응답은 출력 한도(max_tokens)에서 잘렸습니다. 설명·사고는 짧게 하고 "
                   "대본 JSON 하나만 바로 출력하세요.")
+# 1순위(부분 수정 재시도): 직전 시도가 JSON 파싱까지 통과하고 검증 위반만 남았을 때, 전체를 다시 쓰게 하지 않고
+#   직전 JSON 을 assistant 턴에 두고 위반 항목만 최소 수정해 전체 JSON 을 돌려받는다.
+#   Messages API 규칙(공식 문서 Using the Messages API · Thinking blocks, 2026):
+#     - 이전 assistant 턴은 모델 응답이 아니라 우리가 쓴 텍스트여도 된다.
+#     - 적응형 사고(Claude Sonnet 5 기본)에서는 thinking 블록이 없는 assistant 메시지도 유효하다
+#       ("An assistant message with no thinking block — Valid with adaptive thinking").
+#     - thinking 블록이 필요한 경우는 도구 호출 결과를 돌려주는 같은 턴 안이거나 요청의 마지막 assistant 턴이다.
+#       여기서는 user → assistant(JSON 텍스트) → user(수정 지시) 로 assistant 가 마지막이 아니고 도구도 쓰지 않는다.
+#       설사 API 가 이 assistant 턴을 마지막 assistant 턴으로 보더라도 400 이 아니라 thinking 을 끈 채로 처리된다
+#       (공식 문서: 사고 블록 없이 시작하면 thinking off 로 서빙) — 부분 수정 재시도에는 오히려 유리하다.
+#   응답이 잘렸거나(ScriptTruncatedError) JSON 파싱 실패로 raw 가 없으면 기존 전체 재생성 경로로 돌아간다.
+PATCH_INSTRUCTION = (
+    "# 부분 수정 지시\n"
+    "직전 답변의 대본 JSON 을 기준으로, 아래 위반 항목만 최소한으로 고쳐 전체 대본 JSON 하나를 다시 출력하세요.\n"
+    "- 위반 항목에 해당하는 필드만 고치고, 이미 통과한 필드와 문장은 그대로 둡니다.\n"
+    "- JSON 외의 설명·코드 펜스·머리말은 쓰지 않습니다.\n"
+    "- 'N자 초과'는 N자 줄이고 'N자 부족'은 N자 늘립니다.\n"
+)
+VIOLATIONS_HEADER = ("# 앞 시도들의 위반 사항(모두 고칠 것 · 이미 고친 항목도 다시 어기지 말 것 · "
+                     "'N자 초과'는 N자 줄이고 'N자 부족'은 N자 늘린다)\n- ")
 
 
 def _clip(text: str, limit: int = 200) -> str:
@@ -149,19 +169,25 @@ def _clip(text: str, limit: int = 200) -> str:
     return flat if len(flat) <= limit else flat[: limit - 1] + "…"
 
 
-def _retry_prompt(base_prompt: str, seen: list[str], truncated: bool) -> str:
-    """재시도 프롬프트 = 기본 프롬프트 + (앞 시도 위반 누적 · 최근 호출이 잘렸다는 안내).
+def _seen_block(seen: list[str]) -> str:
+    """앞 시도들의 위반 누적 블록. 항목당 RETRY_ITEM_MAX_CHARS, 최대 RETRY_SEEN_MAX 개."""
+    if not seen:
+        return ""
+    items = [_clip(i, RETRY_ITEM_MAX_CHARS) for i in seen[:RETRY_SEEN_MAX]]
+    return "\n\n" + VIOLATIONS_HEADER + "\n- ".join(items)
 
-    위반 항목은 한 항목당 RETRY_ITEM_MAX_CHARS, 최대 RETRY_SEEN_MAX 개까지만 싣는다.
-    """
-    parts = [base_prompt]
-    if seen:
-        items = [_clip(i, RETRY_ITEM_MAX_CHARS) for i in seen[:RETRY_SEEN_MAX]]
-        parts.append("\n\n# 앞 시도들의 위반 사항(모두 고칠 것 · 이미 고친 항목도 다시 어기지 말 것 · "
-                     "'N자 초과'는 N자 줄이고 'N자 부족'은 N자 늘린다)\n- " + "\n- ".join(items))
+
+def _retry_prompt(base_prompt: str, seen: list[str], truncated: bool) -> str:
+    """전체 재생성 재시도 프롬프트 = 기본 프롬프트 + (앞 시도 위반 누적 · 최근 호출이 잘렸다는 안내)."""
+    parts = [base_prompt, _seen_block(seen)]
     if truncated:
         parts.append("\n\n# 앞 시도 호출 실패\n" + TRUNCATED_HINT)
     return "".join(parts)
+
+
+def _patch_prompt(seen: list[str]) -> str:
+    """부분 수정 재시도의 마지막 user 턴. 직전 JSON 은 assistant 턴에 그대로 들어간다."""
+    return PATCH_INSTRUCTION.rstrip("\n") + _seen_block(seen)
 
 
 @dataclass(frozen=True)
@@ -238,15 +264,42 @@ FIRST_PERSON_PATTERN = re.compile(
     r"(?=$|[\s,.!?…])"
 )
 # v1.8.5: 문체 규칙(1인칭·전언형)은 '소프트' — 시도를 다 써도 통과 못 하면, 이것만 위반한 첫 시도를 경고와 함께 쓴다.
-#   숫자·실존명·다른 캐릭터·주말 표현·길이 등 나머지는 '하드' — 끝까지 막는다.
+# 3순위(미세 길이 위반): 기준에서 살짝 벗어난 길이 오차도 소프트로 분류한다(아래 SOFT_LENGTH_TOLERANCE).
+#   숫자·실존명·다른 캐릭터·주말 표현·정책·개수 누락과, 허용치를 넘는 큰 길이 오차는 '하드' — 끝까지 막는다.
 SOFT_ISSUE_MARKERS = ("1인칭 서술", "전언형 암시")
+# 소프트로 허용하는 미세 길이 오차(자). 이 범위를 넘는 길이 위반과 빈 문장은 하드 차단.
+#   예: 정리 38자(상한 35자 + 3자) → 소프트, 정리 50자(+ 15자) → 하드.
+SOFT_LENGTH_TOLERANCE: dict[str, int] = {
+    "훅": 3, "본문": 5, "정리": 5, "내레이션 합계": 5, "캡션": 5,
+}
+# _length_issue()·hooks.hook_issue() 가 만드는 길이 위반 문구만 매칭한다.
+#   형식: "<label> <length>자 — <lo>~<hi>자 필요 (<delta>자 초과|부족)"
+_LENGTH_ISSUE_RE = re.compile(
+    r"^(훅|본문\d+|정리|내레이션 합계|캡션) \d+자 — \d+~\d+자 필요 \((\d+)자 (?:초과|부족)\)$"
+)
+
+
+def _is_soft_length_issue(issue: str) -> bool:
+    """길이 위반 문구가 미세 오차(SOFT_LENGTH_TOLERANCE 이내)인지."""
+    match = _LENGTH_ISSUE_RE.match(issue)
+    if match is None:
+        return False
+    label, delta = match.group(1), int(match.group(2))
+    key = "본문" if label.startswith("본문") else label
+    return delta <= SOFT_LENGTH_TOLERANCE.get(key, 0)
 
 
 def split_issues(issues: list[str]) -> tuple[list[str], list[str]]:
-    """검증 위반을 (하드, 소프트)로 나눈다."""
-    soft = [i for i in issues if any(m in i for m in SOFT_ISSUE_MARKERS)]
+    """검증 위반을 (하드, 소프트)로 나눈다.
+
+    소프트: 문체(1인칭 서술·전언형 암시) + 미세 길이 오차(_is_soft_length_issue).
+    하드: 그 밖의 모든 위반(숫자·실존명·투자조언·링크/해시태그·다른 캐릭터·주말 표현·큰 길이 오차·개수 누락 등).
+    """
+    soft = [i for i in issues if any(m in i for m in SOFT_ISSUE_MARKERS) or _is_soft_length_issue(i)]
     hard = [i for i in issues if i not in soft]
     return hard, soft
+
+
 _QUOTED = re.compile(r"[\"“][^\"”]*[\"”]")
 # v1.8.3 운영 베타 C2: 일요일(휴장)에 "오늘 시장 … 잔잔했다"를 사실처럼 말했다. 주말에는 아래 표현을 기계적으로 막는다.
 #   한국·미국 공휴일 달력은 코드에 없다(추측해 넣지 않는다) — 주말(토·일)만 판정한다.
@@ -293,13 +346,34 @@ def _user_prompt(fmt: str, villain: str | None, hook_type: str, mood: mood_sourc
     return "\n".join(lines)
 
 
-def _call_claude(api_key: str, user_prompt: str, character: str = config.CHARACTER_EDT) -> dict:
-    payload = {
+def _call_claude(api_key: str, user_prompt: str, character: str = config.CHARACTER_EDT,
+                 *, base_prompt: str | None = None, prev_raw: dict | None = None,
+                 effort: str | None = None) -> dict:
+    """Claude Messages API 호출 → 대본 JSON dict.
+
+    prev_raw: 직전 시도가 JSON 파싱까지 통과한 경우 그 dict. 주면 1순위 부분 수정 재시도로
+        user(base_prompt) → assistant(json.dumps(prev_raw)) → user(user_prompt=수정 지시) 3턴을 보낸다.
+    effort: output_config.effort 값(low/medium/high/xhigh/max — 공식 문서 Effort). None 이면
+        파라미터를 보내지 않아 모델 기본값(Claude Sonnet 5 는 high)을 쓴다.
+    """
+    if prev_raw is not None:
+        messages = [
+            {"role": "user", "content": base_prompt or user_prompt},
+            {"role": "assistant", "content": json.dumps(prev_raw, ensure_ascii=False)},
+            {"role": "user", "content": user_prompt},
+        ]
+    else:
+        messages = [{"role": "user", "content": user_prompt}]
+    payload: dict[str, object] = {
         "model": config.CLAUDE_MODEL,
         "max_tokens": config.SHORTS_SCRIPT_MAX_TOKENS,
         "system": system_prompt(character),
-        "messages": [{"role": "user", "content": user_prompt}],
+        "messages": messages,
     }
+    if effort:
+        # 2순위: 잘림(max_tokens) 재시도에서만 effort 를 낮춘다. 공식 문서상 별도 객체여야 한다
+        #   (output_config.effort — thinking 안에 넣으면 400).
+        payload["output_config"] = {"effort": effort}
     try:
         resp = requests.post(
             ai_writer.ANTHROPIC_API_URL,
@@ -318,14 +392,26 @@ def _call_claude(api_key: str, user_prompt: str, character: str = config.CHARACT
     body = resp.json()
     usage = body.get("usage") or {}
     stop_reason = body.get("stop_reason")
-    # v1.8.5: 성공 호출도 사용량을 남겨 재시도 비용을 운영 중에 확인한다.
-    log.info("대본 호출 사용량 input_tokens=%s output_tokens=%s stop_reason=%s",
-             usage.get("input_tokens"), usage.get("output_tokens"), stop_reason)
     blocks = body.get("content", []) or []
     text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+    block_counts: dict[str, int] = {}
+    for b in blocks:
+        kind = str(b.get("type") or "unknown")
+        block_counts[kind] = block_counts.get(kind, 0) + 1
+    blocks_summary = ",".join(f"{k}:{v}" for k, v in block_counts.items()) or "none"
+    thinking_chars = sum(len(b.get("thinking") or "") for b in blocks if b.get("type") == "thinking")
+    # 2순위 관측성: 성공·실패 모든 응답의 사용량을 남긴다(성공 호출은 v1.8.5부터).
+    #   사고 토큰 비중(thinking_chars·blocks)을 로그만으로 판별할 수 있게 effort·max_tokens 도 함께 남긴다.
+    log.info(
+        "대본 호출 사용량 effort=%s input_tokens=%s output_tokens=%s stop_reason=%s max_tokens=%s "
+        "blocks=%s thinking_chars=%d text_chars=%d",
+        effort or "default", usage.get("input_tokens"), usage.get("output_tokens"), stop_reason,
+        config.SHORTS_SCRIPT_MAX_TOKENS, blocks_summary, thinking_chars, len(text),
+    )
     detail = (f"stop_reason={stop_reason} blocks={[b.get('type') for b in blocks]} "
               f"output_tokens={usage.get('output_tokens')} "
-              f"max_tokens={config.SHORTS_SCRIPT_MAX_TOKENS} model={body.get('model') or config.CLAUDE_MODEL}")
+              f"max_tokens={config.SHORTS_SCRIPT_MAX_TOKENS} effort={effort or 'default'} "
+              f"model={body.get('model') or config.CLAUDE_MODEL}")
     if stop_reason == "max_tokens":
         # 2026-12-23: 잘린 응답은 text 가 남아 있어도 버린다. 미완성 JSON 원문을 파싱 오류 문자열에 실어
         #   다음 재시도 프롬프트에 붙이면 프롬프트가 길어지고 원인(max_tokens)도 묻힌다.
@@ -334,9 +420,13 @@ def _call_claude(api_key: str, user_prompt: str, character: str = config.CHARACT
         # 운영 베타 2026-10-04: 원인 판별에 필요한 값(stop_reason·블록 종류·사용량)을 남긴다.
         raise ScriptError(f"text 블록 없음 — {detail}")
     try:
-        return ai_writer._extract_json(text)
+        parsed = ai_writer._extract_json(text)
     except ai_writer.AiWriterError as exc:
         raise ScriptError(_clip(str(exc))) from exc
+    if not isinstance(parsed, dict):
+        # 대본 계약은 최상위 JSON 객체(dict)다. 부분 수정 재시도의 기준으로 쓰려면 dict 여야 한다.
+        raise ScriptError(f"대본 JSON 최상위가 객체가 아님 — {detail}")
+    return parsed
 
 
 # 이미지 프롬프트(영문)에서 막을 다른 캐릭터 표현. GOC 영상에 EDT·호랑이·빌런이 그려지지 않게 한다.
@@ -442,6 +532,13 @@ def write_script(
 ) -> Script:
     """대본 생성. 검증 실패 시 위반 사유를 붙여 재시도. 소진하면 ScriptError.
 
+    재시도 방식:
+      - 직전 시도가 JSON 파싱까지 통과하고 검증 위반만 있으면 부분 수정 재시도(직전 JSON 을 assistant 턴에
+        두고 위반 항목만 최소 수정) — user → assistant → user 3턴.
+      - 응답이 max_tokens 로 잘렸거나 JSON 파싱 실패로 raw 가 없으면 기본 프롬프트로 전체 재생성.
+      - 잘림 뒤 재시도는 config.SHORTS_SCRIPT_EFFORT_LADDER 단계에 따라 effort 를 낮춘다(회당 한 단계).
+      - 문체(1인칭·전언형)·미세 길이 오차만 남은 시도가 있으면 하드 위반이 없는 한 경고와 함께 통과.
+
     extra_instruction: 렌더 길이 초과 등 앞 단계 실패 사유(재생성 지시)를 프롬프트 끝에 붙인다.
     continuity: v1.8.0 연속성 계약(Facebook 회차 원장). None 이면 v1.7.0 과 같은 프롬프트·검증.
     """
@@ -463,7 +560,10 @@ def write_script(
     last: list[str] = []
     seen: list[str] = []   # v1.4.1: 앞 시도들의 위반 누적 — 고친 위반이 다음 시도에 되살아나지 않게 한다
     truncated = False      # 직전 호출이 max_tokens 에서 잘렸는지 — 다음 재시도에 짧게 쓰라는 안내를 붙인다
-    fallback: tuple[dict, list[str], int] | None = None   # v1.8.5: 하드 위반 없이 문체 위반만 있던 첫 시도
+    prev_raw: dict | None = None   # 1순위: 직전 시도가 JSON(dict)까지 통과하면 부분 수정 재시도의 기준 JSON
+    effort: str | None = None      # 2순위: 잘림 재시도에서 낮춘 effort. None = 파라미터 미전달(모델 기본값)
+    effort_step = 0                # 잘림 횟수 — SHORTS_SCRIPT_EFFORT_LADDER 를 한 번에 한 단계씩 내린다
+    fallback: tuple[dict, list[str], int] | None = None   # v1.8.5: 하드 위반 없이 소프트(문체·미세 길이)만 있던 첫 시도
 
     def _accept(raw: dict, attempt: int, warnings: tuple[str, ...] = ()) -> Script:
         spec = hooks.HOOK_SPECS[hook_type]
@@ -489,17 +589,31 @@ def write_script(
         )
 
     for attempt in range(1, config.SHORTS_SCRIPT_ATTEMPTS + 1):
-        prompt = _retry_prompt(base_prompt, seen, truncated)
         try:
-            raw = _call_claude(api_key, prompt, character)
+            if prev_raw is not None:
+                # 1순위: 직전 JSON 을 assistant 턴에 두고 위반 항목만 최소 수정하게 한다.
+                prompt = _patch_prompt(seen)
+                raw = _call_claude(api_key, prompt, character, base_prompt=base_prompt,
+                                   prev_raw=prev_raw, effort=effort)
+            else:
+                # 잘림·파싱 실패 직후: 기본 프롬프트로 전체 재생성(기존 경로).
+                prompt = _retry_prompt(base_prompt, seen, truncated)
+                raw = _call_claude(api_key, prompt, character, effort=effort)
         except ScriptTruncatedError as exc:
             last = [str(exc)]
             truncated = True
-            log.warning("대본 생성 실패 (%d/%d): %s", attempt, config.SHORTS_SCRIPT_ATTEMPTS, exc)
+            prev_raw = None   # 잘린 응답은 기준 JSON 으로 쓰지 않는다 → 다음 시도는 전체 재생성
+            ladder = config.SHORTS_SCRIPT_EFFORT_LADDER
+            if ladder:
+                effort = ladder[min(effort_step, len(ladder) - 1)]
+                effort_step += 1
+            log.warning("대본 생성 실패 (%d/%d)·다음 effort=%s: %s", attempt,
+                        config.SHORTS_SCRIPT_ATTEMPTS, effort or "default", exc)
             continue
         except ScriptError as exc:
             last = [str(exc)]
             truncated = False
+            prev_raw = None   # JSON 파싱 실패·API 오류 — 기준 JSON 이 없으니 전체 재생성으로 돌아간다
             log.warning("대본 생성 실패 (%d/%d): %s", attempt, config.SHORTS_SCRIPT_ATTEMPTS, exc)
             continue
         last = validate(raw, hook_type, used_captions, character, continuity, day)
@@ -512,10 +626,11 @@ def write_script(
                     json.dumps(last, ensure_ascii=False))
         seen.extend(i for i in last if i not in seen)
         truncated = False
+        prev_raw = raw   # 검증 위반만 있는 JSON → 다음 시도는 부분 수정 재시도
     if fallback is not None:
-        # v1.8.5: 문체(1인칭·전언형) 위반만 있던 시도가 있으면 편을 버리지 않고 경고와 함께 넘긴다(미리보기에서 사람이 확인).
+        # v1.8.5: 문체(1인칭·전언형)·미세 길이 위반만 있던 시도가 있으면 편을 버리지 않고 경고와 함께 넘긴다(미리보기에서 사람이 확인).
         raw, soft, attempt = fallback
-        log.warning("대본 문체 경고와 함께 통과 (시도 %d/%d 결과 사용): %s", attempt, config.SHORTS_SCRIPT_ATTEMPTS,
-                    json.dumps(soft, ensure_ascii=False))
+        log.warning("대본 소프트 경고(문체·미세 길이)와 함께 통과 (시도 %d/%d 결과 사용): %s", attempt,
+                    config.SHORTS_SCRIPT_ATTEMPTS, json.dumps(soft, ensure_ascii=False))
         return _accept(raw, attempt, tuple(soft))
     raise ScriptError(f"대본 재시도 소진: {last}")
