@@ -116,13 +116,23 @@ def select_hook_type(
     return chosen
 
 
+def length_delta(length: int, lo: int, hi: int) -> str:
+    """길이 위반의 초과·부족 자수(예: '3자 초과' · '2자 부족'). 범위 안이면 빈 문자열."""
+    if length > hi:
+        return f"{length - hi}자 초과"
+    if length < lo:
+        return f"{lo - length}자 부족"
+    return ""
+
+
 def hook_issue(line: str, hook_type: str) -> str | None:
     """훅 문장 제약 위반 사유. 없으면 None."""
     text = (line or "").strip()
     if not text:
         return "훅 문장 없음"
     if not HOOK_MIN_CHARS <= len(text) <= HOOK_MAX_CHARS:
-        return f"훅 {len(text)}자 — {HOOK_MIN_CHARS}~{HOOK_MAX_CHARS}자 필요"
+        return (f"훅 {len(text)}자 — {HOOK_MIN_CHARS}~{HOOK_MAX_CHARS}자 필요 "
+                f"({length_delta(len(text), HOOK_MIN_CHARS, HOOK_MAX_CHARS)})")
     if hook_type == HOOK_D and not text.startswith(URGENT_PREFIX):
         return f"D 유형은 '{URGENT_PREFIX}' 로 시작해야 함"
     return None
