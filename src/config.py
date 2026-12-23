@@ -730,7 +730,12 @@ SHORTS_SCRIPT_ATTEMPTS = 3        # 대본 생성 최대 시도
 # v1.8.2 운영 베타: Claude Sonnet 5 는 적응형 사고(thinking)가 기본으로 켜져 있고(effort high), 사고 토큰도
 #   max_tokens 에 포함된다(공식 문서 Thinking · What's new in Claude Sonnet 5). 1500 이면 사고만으로 소진돼
 #   text 블록 없이 끝날 수 있다 → 사고 + 대본 JSON 이 함께 들어갈 여유를 둔다. 응답이 길어지므로 시간 제한도 늘린다.
-SHORTS_SCRIPT_MAX_TOKENS = 8000
+# 2026-12-23: 8000 도 부족했다(run 51207411904, sv-20261223-1) — 1차 시도는 사고+대본 3979 토큰으로
+#   끝났지만, 검증 실패 뒤 재시도에서는 사고만 8000 을 채워 text 블록이 사라지거나 JSON 이 잘렸다.
+#   공식 문서: 사고가 한도의 큰 몫을 쓰면 '사고만 하다 잘린 응답 + stop_reason=max_tokens' 가 나오며
+#   max_tokens 를 올리거나 effort 를 낮추면 해소된다(Sonnet 5 최대 출력 128K). 모델의 사고 기본값
+#   (effort)은 그대로 두고, p76 원고와 같은 16000 으로 두 배 여유를 둔다. 필요하면 env 로 조절한다.
+SHORTS_SCRIPT_MAX_TOKENS = _int_env("SHORTS_SCRIPT_MAX_TOKENS", 16000)
 SHORTS_SCRIPT_TIMEOUT_SEC = 180
 SHORTS_TTS_ATTEMPTS = 2
 

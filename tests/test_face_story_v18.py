@@ -1313,7 +1313,7 @@ class TestBetaScriptThinking:
 
         monkeypatch.setattr(script_writer.requests, "post", fake_post)
         assert script_writer._call_claude("k", "p", "GOC") == {"hook": "x"}
-        assert seen["json"]["max_tokens"] == config.SHORTS_SCRIPT_MAX_TOKENS >= 8000
+        assert seen["json"]["max_tokens"] == config.SHORTS_SCRIPT_MAX_TOKENS >= 16000
         assert seen["timeout"] == config.SHORTS_SCRIPT_TIMEOUT_SEC
         assert "thinking" not in seen["json"]          # 사고 설정은 모델 기본값 유지(모델별 허용값이 다름)
 

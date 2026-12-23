@@ -126,6 +126,44 @@ class ScriptError(RuntimeError):
     """대본 생성 실패(재시도 소진)."""
 
 
+class ScriptTruncatedError(ScriptError):
+    """응답이 출력 한도(max_tokens)에서 잘림 — text 가 없거나 JSON 이 미완성이다."""
+
+
+def _length_issue(label: str, length: int, lo: int, hi: int) -> str:
+    """길이 위반 문구. 재시도 때 모델이 고칠 양을 알 수 있게 초과·부족 자수를 함께 적는다."""
+    delta = hooks.length_delta(length, lo, hi)
+    return f"{label} {length}자 — {lo}~{hi}자 필요" + (f" ({delta})" if delta else "")
+
+
+# 재시도 프롬프트 폭주 방지: 오류 원문·위반 목록이 그대로 쌓여 입력이 길어지지 않게 자른다.
+RETRY_ITEM_MAX_CHARS = 140
+RETRY_SEEN_MAX = 12
+TRUNCATED_HINT = ("직전 응답은 출력 한도(max_tokens)에서 잘렸습니다. 설명·사고는 짧게 하고 "
+                  "대본 JSON 하나만 바로 출력하세요.")
+
+
+def _clip(text: str, limit: int = 200) -> str:
+    """한 줄로 접고 길이를 제한한다 — 오류 원문(JSON 조각 등)이 재시도 프롬프트를 부풀리지 않게."""
+    flat = " ".join(str(text).split())
+    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
+
+
+def _retry_prompt(base_prompt: str, seen: list[str], truncated: bool) -> str:
+    """재시도 프롬프트 = 기본 프롬프트 + (앞 시도 위반 누적 · 최근 호출이 잘렸다는 안내).
+
+    위반 항목은 한 항목당 RETRY_ITEM_MAX_CHARS, 최대 RETRY_SEEN_MAX 개까지만 싣는다.
+    """
+    parts = [base_prompt]
+    if seen:
+        items = [_clip(i, RETRY_ITEM_MAX_CHARS) for i in seen[:RETRY_SEEN_MAX]]
+        parts.append("\n\n# 앞 시도들의 위반 사항(모두 고칠 것 · 이미 고친 항목도 다시 어기지 말 것 · "
+                     "'N자 초과'는 N자 줄이고 'N자 부족'은 N자 늘린다)\n- " + "\n- ".join(items))
+    if truncated:
+        parts.append("\n\n# 앞 시도 호출 실패\n" + TRUNCATED_HINT)
+    return "".join(parts)
+
+
 @dataclass(frozen=True)
 class Beat:
     narration: str
@@ -279,21 +317,26 @@ def _call_claude(api_key: str, user_prompt: str, character: str = config.CHARACT
         raise ScriptError(f"Claude API {resp.status_code}: {resp.text[:300]}")
     body = resp.json()
     usage = body.get("usage") or {}
+    stop_reason = body.get("stop_reason")
     # v1.8.5: 성공 호출도 사용량을 남겨 재시도 비용을 운영 중에 확인한다.
     log.info("대본 호출 사용량 input_tokens=%s output_tokens=%s stop_reason=%s",
-             usage.get("input_tokens"), usage.get("output_tokens"), body.get("stop_reason"))
+             usage.get("input_tokens"), usage.get("output_tokens"), stop_reason)
     blocks = body.get("content", []) or []
     text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+    detail = (f"stop_reason={stop_reason} blocks={[b.get('type') for b in blocks]} "
+              f"output_tokens={usage.get('output_tokens')} "
+              f"max_tokens={config.SHORTS_SCRIPT_MAX_TOKENS} model={body.get('model') or config.CLAUDE_MODEL}")
+    if stop_reason == "max_tokens":
+        # 2026-12-23: 잘린 응답은 text 가 남아 있어도 버린다. 미완성 JSON 원문을 파싱 오류 문자열에 실어
+        #   다음 재시도 프롬프트에 붙이면 프롬프트가 길어지고 원인(max_tokens)도 묻힌다.
+        raise ScriptTruncatedError(f"응답이 출력 한도에서 잘림(max_tokens) — {detail}")
     if not text.strip():
         # 운영 베타 2026-10-04: 원인 판별에 필요한 값(stop_reason·블록 종류·사용량)을 남긴다.
-        raise ScriptError(
-            f"text 블록 없음 — stop_reason={body.get('stop_reason')} "
-            f"blocks={[b.get('type') for b in blocks]} output_tokens={usage.get('output_tokens')} "
-            f"max_tokens={config.SHORTS_SCRIPT_MAX_TOKENS} model={body.get('model') or config.CLAUDE_MODEL}")
+        raise ScriptError(f"text 블록 없음 — {detail}")
     try:
         return ai_writer._extract_json(text)
     except ai_writer.AiWriterError as exc:
-        raise ScriptError(str(exc)) from exc
+        raise ScriptError(_clip(str(exc))) from exc
 
 
 # 이미지 프롬프트(영문)에서 막을 다른 캐릭터 표현. GOC 영상에 EDT·호랑이·빌런이 그려지지 않게 한다.
@@ -328,16 +371,16 @@ def validate(raw: dict, hook_type: str, used_captions: set[str] | None = None,
         issues.append(f"본문 {len(body)}개 — {BODY_BEATS}개 필요")
     for i, line in enumerate(body, start=1):
         if not BODY_MIN_CHARS <= len(line) <= BODY_MAX_CHARS:
-            issues.append(f"본문{i} {len(line)}자 — {BODY_MIN_CHARS}~{BODY_MAX_CHARS}자 필요")
+            issues.append(_length_issue(f"본문{i}", len(line), BODY_MIN_CHARS, BODY_MAX_CHARS))
     if not CLOSING_MIN_CHARS <= len(closing) <= CLOSING_MAX_CHARS:
-        issues.append(f"정리 {len(closing)}자 — {CLOSING_MIN_CHARS}~{CLOSING_MAX_CHARS}자 필요")
+        issues.append(_length_issue("정리", len(closing), CLOSING_MIN_CHARS, CLOSING_MAX_CHARS))
     total = len(hook) + sum(len(x) for x in body) + len(closing)
     if not TOTAL_MIN_CHARS <= total <= TOTAL_MAX_CHARS:
-        issues.append(f"내레이션 합계 {total}자 — {TOTAL_MIN_CHARS}~{TOTAL_MAX_CHARS}자 필요")
+        issues.append(_length_issue("내레이션 합계", total, TOTAL_MIN_CHARS, TOTAL_MAX_CHARS))
     if len(prompts) != config.SHORTS_IMAGE_COUNT or any(not p for p in prompts):
         issues.append(f"이미지 프롬프트 {len(prompts)}개 — {config.SHORTS_IMAGE_COUNT}개 필요")
     if not CAPTION_MIN_CHARS <= len(caption) <= CAPTION_BODY_MAX:
-        issues.append(f"캡션 {len(caption)}자 — {CAPTION_MIN_CHARS}~{CAPTION_BODY_MAX}자 필요")
+        issues.append(_length_issue("캡션", len(caption), CAPTION_MIN_CHARS, CAPTION_BODY_MAX))
     if caption and caption in (used_captions or set()):
         issues.append("캡션이 같은 날 다른 편과 같음")
     extra = face_story.continuity_texts(raw.get("continuity")) if continuity is not None else []
@@ -419,6 +462,7 @@ def write_script(
     prompt = base_prompt
     last: list[str] = []
     seen: list[str] = []   # v1.4.1: 앞 시도들의 위반 누적 — 고친 위반이 다음 시도에 되살아나지 않게 한다
+    truncated = False      # 직전 호출이 max_tokens 에서 잘렸는지 — 다음 재시도에 짧게 쓰라는 안내를 붙인다
     fallback: tuple[dict, list[str], int] | None = None   # v1.8.5: 하드 위반 없이 문체 위반만 있던 첫 시도
 
     def _accept(raw: dict, attempt: int, warnings: tuple[str, ...] = ()) -> Script:
@@ -445,10 +489,17 @@ def write_script(
         )
 
     for attempt in range(1, config.SHORTS_SCRIPT_ATTEMPTS + 1):
+        prompt = _retry_prompt(base_prompt, seen, truncated)
         try:
             raw = _call_claude(api_key, prompt, character)
+        except ScriptTruncatedError as exc:
+            last = [str(exc)]
+            truncated = True
+            log.warning("대본 생성 실패 (%d/%d): %s", attempt, config.SHORTS_SCRIPT_ATTEMPTS, exc)
+            continue
         except ScriptError as exc:
             last = [str(exc)]
+            truncated = False
             log.warning("대본 생성 실패 (%d/%d): %s", attempt, config.SHORTS_SCRIPT_ATTEMPTS, exc)
             continue
         last = validate(raw, hook_type, used_captions, character, continuity, day)
@@ -460,7 +511,7 @@ def write_script(
         log.warning("대본 검증 실패 (%d/%d): %s", attempt, config.SHORTS_SCRIPT_ATTEMPTS,
                     json.dumps(last, ensure_ascii=False))
         seen.extend(i for i in last if i not in seen)
-        prompt = base_prompt + "\n\n# 앞 시도들의 위반 사항(모두 고칠 것 · 이미 고친 항목도 다시 어기지 말 것)\n- " + "\n- ".join(seen)
+        truncated = False
     if fallback is not None:
         # v1.8.5: 문체(1인칭·전언형) 위반만 있던 시도가 있으면 편을 버리지 않고 경고와 함께 넘긴다(미리보기에서 사람이 확인).
         raw, soft, attempt = fallback

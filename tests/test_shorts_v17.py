@@ -287,6 +287,84 @@ class TestScript:
         assert set(script_writer.BEAT_IMAGE_SLOT) == set(range(config.SHORTS_IMAGE_COUNT))
 
 
+class TestScriptRetryHardening:
+    """2026-12-23 run 51207411904(sv-20261223-1): 사고 토큰이 max_tokens 를 소진한 뒤의 처리."""
+
+    def test_max_tokens_headroom(self):
+        # 8000 에서는 재시도 때 사고만으로 소진됐다 → 16000 여유
+        assert config.SHORTS_SCRIPT_MAX_TOKENS >= 16000
+
+    def test_truncated_response_raises_clear_error_without_raw_json(self, monkeypatch):
+        body = {
+            "content": [
+                {"type": "thinking", "thinking": "..."},
+                {"type": "text", "text": '```json\n{\n  "hook": "경고등이 소리 없이 켜졌다",\n  "body": ['},
+            ],
+            "stop_reason": "max_tokens",
+            "usage": {"input_tokens": 2581, "output_tokens": 16000},
+            "model": "claude-sonnet-5",
+        }
+        resp = mock.Mock(status_code=200)
+        resp.json.return_value = body
+        monkeypatch.setattr(script_writer.requests, "post", lambda *a, **k: resp)
+        with pytest.raises(script_writer.ScriptTruncatedError) as info:
+            script_writer._call_claude("k", "p", "GOC")
+        msg = str(info.value)
+        assert "max_tokens" in msg and "output_tokens=16000" in msg and "claude-sonnet-5" in msg
+        assert "경고등이" not in msg and "```" not in msg   # 잘린 JSON 원문을 오류에 싣지 않는다
+
+    def test_truncated_retry_adds_hint_and_prompt_stays_bounded(self, monkeypatch):
+        calls = []
+
+        def fake(api_key, prompt, character="EDT"):
+            calls.append(prompt)
+            if len(calls) == 1:
+                raise script_writer.ScriptTruncatedError(
+                    "응답이 출력 한도에서 잘림(max_tokens) — " + "x" * 3000)
+            return _valid_raw()
+
+        monkeypatch.setattr(script_writer, "_call_claude", fake)
+        s = script_writer.write_script("k", content_id="sv-20261005-1", fmt="F1",
+                                       mood=mood_source.Mood("none"))
+        assert len(calls) == 2
+        assert "직전 응답은 출력 한도" in calls[1] and "max_tokens" in calls[1]
+        assert len(calls[1]) <= len(calls[0]) + 300   # 오류 원문 3000자가 프롬프트에 붙지 않는다
+        assert len(s.beats) == script_writer.BEAT_COUNT
+
+    def test_retry_prompt_reports_excess_chars(self, monkeypatch):
+        long_closing = _valid_raw()["closing"] + "가나다라마바사아자차카타"   # 26 + 12 = 38자
+        bad = _valid_raw()
+        bad["closing"] = long_closing
+        calls = []
+
+        def fake(api_key, prompt, character="EDT"):
+            calls.append(prompt)
+            return bad if len(calls) == 1 else _valid_raw()
+
+        monkeypatch.setattr(script_writer, "_call_claude", fake)
+        script_writer.write_script("k", content_id="sv-20261005-1", fmt="F1",
+                                   mood=mood_source.Mood("none"))
+        assert len(long_closing) == 38
+        assert "정리 38자 — 15~35자 필요 (3자 초과)" in calls[1]
+        assert "'N자 초과'는 N자 줄이고" in calls[1]
+
+    def test_validate_and_hook_report_deficit_and_excess(self):
+        raw = _valid_raw()
+        raw["closing"] = "짧은 정리입니다"                 # 8자 → 7자 부족
+        raw["body"][0] = "가" * 49                        # 49자 → 1자 초과
+        issues = script_writer.validate(raw, hooks.HOOK_B)
+        assert "정리 8자 — 15~35자 필요 (7자 부족)" in issues
+        assert "본문1 49자 — 25~48자 필요 (1자 초과)" in issues
+        assert "6자 부족" in hooks.hook_issue("짧다", hooks.HOOK_A)
+        assert "1자 초과" in hooks.hook_issue("가" * 15, hooks.HOOK_A)
+
+    def test_retry_prompt_caps_seen_items(self):
+        seen = ["가" * 500] + [f"위반{i}" for i in range(20)]
+        prompt = script_writer._retry_prompt("base", seen, False)
+        assert "위반0" in prompt and "위반19" not in prompt
+        assert len(prompt) < len("base") + script_writer.RETRY_ITEM_MAX_CHARS * script_writer.RETRY_SEEN_MAX + 200
+
+
 class TestLint:
     def test_shorts_allows_edt_chat_does_not(self):
         content.lint_shorts("EDT 가 금리 이야기를 꺼냅니다", max_len=60, label="본문")
